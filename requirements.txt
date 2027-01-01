@@ -1,0 +1,5 @@
+pypdf>=4.0
+edge-tts>=6.1
+trafilatura>=1.8
+requests>=2.28
+readability-lxml>=0.8.1

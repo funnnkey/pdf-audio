@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.pdf_to_mp3_cache/
+*.mp3
+*.tmp
