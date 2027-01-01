@@ -26,6 +26,9 @@ worker_b64 = base64.b64encode(worker.encode("utf-8")).decode("ascii")
 
 # no manifest / icons when opened from the filesystem
 html = re.sub(r'\s*<link rel="manifest"[^>]*>', "", html)
+# OCR needs the tesseract worker, wasm core and trained data, which cannot live inside
+# one file: the single-file build leaves OCR out and the app says so.
+html = re.sub(r'\s*<script src="vendor/ocr/tesseract.min.js"></script>', "", html)
 html = re.sub(r'\s*<link rel="icon"[^>]*>', "", html)
 html = re.sub(r'\s*<link rel="apple-touch-icon"[^>]*>', "", html)
 html = html.replace("<title>Listen — PDF to speech</title>",
@@ -41,6 +44,7 @@ boot = """
   var el = document.getElementById('pdfjs-worker-b64');
   var b64 = el.textContent.trim();
   el.parentNode.removeChild(el);
+  window.__LISTEN_NO_OCR = true;
   try {
     var bin = atob(b64), bytes = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
