@@ -114,6 +114,7 @@
     color:var(--accent-ink); font-size:28px; font-weight:700; display:flex; align-items:center; justify-content:center;
   }
   .play:active{transform:scale(.97)}
+  .play[disabled]{opacity:.45; cursor:not-allowed}
   .statusrow{display:flex; align-items:center; gap:10px; justify-content:space-between}
   .mini{
     min-height:44px; padding:0 14px; border-radius:12px; border:1px solid var(--line);
@@ -180,6 +181,8 @@
       <div class="docmeta" id="docMeta">…</div>
       <div class="progress"><div id="bar"></div></div>
     </div>
+
+    <div id="readerMsg"></div>
 
     <div id="textPanel" class="textpanel" aria-live="off"></div>
 
@@ -269,19 +272,18 @@
     resumeCard: $('resumeCard'), resumeTitle: $('resumeTitle'), resumeMeta: $('resumeMeta'), btnResume: $('btnResume'),
     homeMsg: $('homeMsg'),
     docTitle: $('docTitle'), docMeta: $('docMeta'), bar: $('bar'),
-    textPanel: $('textPanel'),
+    textPanel: $('textPanel'), readerMsg: $('readerMsg'),
     langNote: $('langNote'), status: $('status'),
     btnPlay: $('btnPlay'), btnPrev: $('btnPrev'), btnNext: $('btnNext'),
     btnSpeed: $('btnSpeed'), btnTextToggle: $('btnTextToggle')
   };
 
   var SPEEDS = [1, 1.25, 1.5, 0.8];
-  var MAX_CHARS = 160;          // Chrome Android cuts long utterances (~15s); keep chunks short
   var POS_KEY = 'listen.pos.v1';
 
   var S = {
     title: '', docKey: '', pages: 0,
-    sentences: [], idx: 0,
+    sentences: [], idx: 0, damaged: false,
     playing: false, busy: false,
     lang: 'en', rate: 1,
     voices: [], voiceNote: '',
@@ -337,100 +339,489 @@
     setTimeout(function () { refreshVoices(); updateLangNote(); }, 400);
   }
 
-  /* ---------- PDF text extraction ---------- */
-  function itemsToText(items) {
-    var out = '';
-    var lastY = null, lastEnd = null;
-    for (var i = 0; i < items.length; i++) {
+  /* ---------- PDF text extraction ----------
+   * pdf.js hands back text items in content-stream order, which for textbooks and
+   * two-column papers is column-interleaved and split mid-word at line ends. Everything
+   * below rebuilds reading order from the item coordinates, then cleans the result for
+   * speech: hyphenated line breaks rejoined, running heads/footers/page numbers dropped,
+   * ligatures and web junk removed, sentences split without chopping at abbreviations.
+   *
+   * The functions between the "extraction core" markers are pure (no DOM, no pdf.js) so
+   * the same code can be exercised against a test corpus in Node.
+   */
+  /* ==== extraction core ==== */
+  var MAX_CHARS = 160;              // Chrome Android cuts long utterances (~15s); keep chunks short
+  var SPACE_GAP = 0.18;             // gap (in ems) between two items that means a word space
+  var EDGE_TOP = 0.91, EDGE_BOT = 0.09;   // page fractions treated as running-head/footer zones
+  var REPEAT_SHARE = 0.35;          // an edge line repeating on this share of pages is furniture
+  var REPEAT_MIN = 2;
+
+  function isLatinLetter(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+      (c >= 0x00c0 && c <= 0x024f) || (c >= 0x1e00 && c <= 0x1eff);
+  }
+  function isDev(c) { return c >= 0x0900 && c <= 0x097f; }
+
+  /* Group text items into lines by baseline, then give each line its text and extent.
+     Rotated items are margin stamps (the arXiv banner and friends), not body text. */
+  function buildLines(items, pageW, pageH) {
+    var raw = [], i;
+    for (i = 0; i < items.length; i++) {
       var it = items[i];
-      if (typeof it.str !== 'string' || it.str.length === 0) {
-        if (it.hasEOL) { out += '\n'; lastY = null; lastEnd = null; }
-        continue;
-      }
+      if (!it || typeof it.str !== 'string' || !it.str) continue;
       var tr = it.transform || [1, 0, 0, 1, 0, 0];
-      var x = tr[4], y = Math.round(tr[5]);
-      var h = it.height || 10;
-      if (out && lastY !== null && Math.abs(y - lastY) > Math.max(2, h * 0.4)) {
-        out += '\n';
-      } else if (out && lastEnd !== null && (x - lastEnd) > Math.max(1, h * 0.22)) {
-        out += ' ';
+      var h = Math.abs(it.height || 0) || Math.abs(tr[3] || 0) || 10;
+      var x = tr[4], y = tr[5], w = it.width || 0;
+      raw.push({ s: it.str, x: x, x1: x + w, y: y, h: h, rot: Math.abs(tr[1]) > Math.abs(tr[0]) * 0.5 });
+    }
+    if (!raw.length) return [];
+
+    // drop the rotated minority: a sideways stamp in the margin, not a reading line
+    var upright = 0, sideways = 0;
+    for (i = 0; i < raw.length; i++) { if (raw[i].rot) sideways++; else upright++; }
+    if (sideways && upright >= sideways) raw = raw.filter(function (r) { return !r.rot; });
+    if (!raw.length) return [];
+
+    raw.sort(function (a, b) { return (b.y - a.y) || (a.x - b.x); });
+
+    var groups = [], cur = null;
+    for (i = 0; i < raw.length; i++) {
+      var r = raw[i];
+      if (!cur || Math.abs(r.y - cur.y) > Math.max(2.5, 0.5 * Math.max(r.h, cur.h))) {
+        cur = { y: r.y, h: r.h, items: [r] };
+        groups.push(cur);
+      } else {
+        cur.items.push(r);
+        if (r.h > cur.h) cur.h = r.h;
       }
-      out += it.str;
-      lastY = y;
-      lastEnd = x + (it.width || 0);
-      if (it.hasEOL) { out += '\n'; lastY = null; lastEnd = null; }
+    }
+
+    var out = [];
+    for (i = 0; i < groups.length; i++) {
+      var g = groups[i];
+      g.items.sort(function (a, b) { return a.x - b.x; });
+      var hs = g.items.map(function (t) { return t.h; }).sort(function (a, b) { return a - b; });
+      var medH = hs[Math.floor(hs.length / 2)] || 10;
+
+      // A wide horizontal gap on one baseline is two separate lines (body text next to a
+      // footer, a table row, a marginal note), not one line. pdf.js often pads the gap with
+      // a space item, so gaps are measured between the last real item and the next one.
+      var segs = [], seg = null, lastEnd = null;
+      for (var j = 0; j < g.items.length; j++) {
+        var t = g.items[j];
+        var blank = !t.s.trim();
+        if (!blank && t.h < medH * 0.78 && t.s.replace(/\s/g, '').length <= 3 && !/[\p{L}]/u.test(t.s)) continue;
+        if (!seg) { seg = { text: '', items: [], lastSpace: false }; segs.push(seg); lastEnd = null; }
+        if (blank) { if (seg.text) { seg.text += ' '; seg.lastSpace = true; } continue; }
+        var gap = lastEnd === null ? 0 : t.x - lastEnd;
+        if (lastEnd !== null && gap > Math.max(12, medH * 1.5)) {
+          seg = { text: '', items: [], lastSpace: false };
+          segs.push(seg);
+          gap = 0;
+        }
+        if (lastEnd !== null && !seg.lastSpace && gap > Math.max(1.2, medH * SPACE_GAP) && !/\s$/.test(seg.text)) seg.text += ' ';
+        seg.text += t.s;
+        seg.items.push(t);
+        lastEnd = t.x1;
+        seg.lastSpace = false;
+      }
+
+      for (var si = 0; si < segs.length; si++) {
+        var sg = segs[si];
+        var text = sg.text.replace(/\s+/g, ' ').trim();
+        if (!text || !sg.items.length) continue;
+        out.push({
+          text: text,
+          x0: sg.items[0].x,
+          x1: sg.items[sg.items.length - 1].x1,
+          y: g.y,
+          h: medH,
+          edge: (g.y >= pageH * EDGE_TOP) || (g.y <= pageH * EDGE_BOT)
+        });
+      }
     }
     return out;
   }
 
-  function normalize(text) {
-    return String(text)
-      .replace(/\u00ad/g, '')
-      .replace(/\r/g, '')
-      .replace(/[ \t\f\v]+/g, ' ')
-      .replace(/ ?\n ?/g, '\n')
-      .replace(/\n{2,}/g, '\n')
-      .trim();
+  /* A two-column page has a vertical channel that almost no line crosses. Counting
+     crossings per x (rather than asking for empty space) keeps titles and full-width
+     headings, which do span the channel, from hiding it. */
+  function findGutter(lines, pageW) {
+    var n = lines.length, i;
+    if (n < 8) return null;
+    var minX = Infinity, maxX = -Infinity;
+    for (i = 0; i < n; i++) {
+      if (lines[i].x0 < minX) minX = lines[i].x0;
+      if (lines[i].x1 > maxX) maxX = lines[i].x1;
+    }
+    var span = maxX - minX;
+    if (!(span > pageW * 0.45)) return null;
+
+    var maxCross = Math.max(1, Math.floor(n * 0.15));
+    var bestLen = 0, bestStart = -1, runStart = -1;
+    for (var x = Math.ceil(minX); x <= Math.floor(maxX); x++) {
+      var cross = 0;
+      for (i = 0; i < n; i++) if (lines[i].x0 < x - 0.5 && lines[i].x1 > x + 0.5) cross++;
+      if (cross <= maxCross) { if (runStart < 0) runStart = x; }
+      else if (runStart >= 0) {
+        if (x - runStart > bestLen) { bestLen = x - runStart; bestStart = runStart; }
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0 && Math.floor(maxX) - runStart > bestLen) { bestLen = Math.floor(maxX) - runStart; bestStart = runStart; }
+    if (bestLen < Math.max(9, pageW * 0.012)) return null;
+
+    var gutter = bestStart + bestLen / 2;
+    if (gutter < minX + span * 0.25 || gutter > maxX - span * 0.25) return null;
+
+    var left = 0, right = 0, cross2 = 0;
+    for (i = 0; i < n; i++) {
+      if (lines[i].x1 <= gutter + 2) left++;
+      else if (lines[i].x0 >= gutter - 2) right++;
+      else cross2++;
+    }
+    if (left < n * 0.2 || right < n * 0.2) return null;
+    if (cross2 > n * 0.2) return null;
+    return { gutter: gutter, left: left, right: right, cross: cross2 };
   }
 
-  var ABBR = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e|No|Fig|Eq|cf|Ch|pp|Vol|p)\.$/i;
+  /* Read a band of the page at a time: left column top-to-bottom, then right column.
+     A line that spans the gutter (title, section rule, full-width figure) closes the
+     band and is read in its own place. */
+  function orderPageLines(lines, gutter) {
+    if (!gutter) return lines.map(function (l, i) { l.newBlock = i === 0; return l; });
+    var bands = [], band = { span: [], left: [], right: [] }, i;
+    for (i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      if (l.x0 < gutter.gutter - 2 && l.x1 > gutter.gutter + 2) {
+        bands.push(band);
+        bands.push({ span: [l], left: [], right: [] });
+        band = { span: [], left: [], right: [] };
+      } else if (l.x1 <= gutter.gutter + 2) band.left.push(l);
+      else band.right.push(l);
+    }
+    bands.push(band);
+    var out = [];
+    for (i = 0; i < bands.length; i++) {
+      var bd = bands[i], k;
+      for (k = 0; k < bd.span.length; k++) { bd.span[k].newBlock = true; out.push(bd.span[k]); }
+      for (k = 0; k < bd.left.length; k++) { bd.left[k].newBlock = k === 0; out.push(bd.left[k]); }
+      for (k = 0; k < bd.right.length; k++) { bd.right[k].newBlock = k === 0; out.push(bd.right[k]); }
+    }
+    return out;
+  }
+
+  /* Words that really do carry a hyphen at a line break. Anything else that ends a line
+     with "-" is a word broken by justification and is rejoined. */
+  var HYPHEN_KEEP = /^(?:self|well|ill|non|cross|multi|semi|anti|pre|post|co|ex|all|half|full|long|short|high|low|mid|over|under|out|up|down|off|on|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|hundred|thousand|part|vice|pro|quasi|pseudo|meta|micro|macro|mini|ultra|extra|infra|inter|intra|sub|super|trans|hyper|hypo|electro|neuro|socio|techno|state|cost|user|case|real|open|closed|end|top|bottom|left|right|front|back|north|south|east|west|father|mother|brother|sister|son|daughter|grand|great|step|foster|eco|bio|geo|photo|audio|video|tele|auto|nano|pico|mega|giga|kilo|milli|centi|deci|deca|hemi|demi|proto|neo|paleo|arch|the|and|of|to|in|by|for|with|from|per|first|second|third|world|india|indian|english|hindi|machine|deep|data|open|source|hard|soft|time|life|day|night|year|month|week|two|three|four|five|ten)$/i;
+
+  /* Join the ordered lines of one page into running text. Paragraph breaks are what let
+     sentences end where the author ended them instead of at every printed line. */
+  function joinPageLines(lines, pageH) {
+    var out = '', prev = null, i, rightEdge = 0, bodyH = 0, hs = [];
+    for (i = 0; i < lines.length; i++) {
+      if (lines[i].x1 > rightEdge) rightEdge = lines[i].x1;
+      hs.push(lines[i].h);
+    }
+    hs.sort(function (a, b) { return a - b; });
+    bodyH = hs[Math.floor(hs.length / 2)] || 10;
+    for (i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      if (!l.text) continue;
+      if (!prev) { out = l.text; prev = l; continue; }
+      var gap = prev.y - l.y;
+      var para = !!l.newBlock ||
+        gap > Math.max(prev.h, l.h) * 1.45 || gap < 0 ||
+        l.h > bodyH * 1.15 || prev.h > bodyH * 1.15 ||          // a heading line stands alone
+        (prev.x1 < rightEdge - prev.h * 2.5 && l.x0 > prev.x0 + prev.h * 0.8);
+      out += (para ? '\n\n' : '\n') + l.text;
+      prev = l;
+    }
+    return out;
+  }
+
+  function rejoinHyphens(text) {
+    return String(text).replace(/([\p{L}][\u00ad\u002d\u2010\u2011])[ \t]*\n{1,2}[ \t]*([\p{L}][^\s]*)/gu,
+      function (m, end, next) {
+        var soft = end.charCodeAt(end.length - 1) === 0x00ad;
+        var stem = end.slice(0, -1);
+        if (soft) return stem + next;
+        // a real compound keeps its hyphen: known prefix, or the rest is hyphenated too
+        if (HYPHEN_KEEP.test(stem) || /[\u002d\u2010\u2011]/.test(stem) || /[\u002d\u2010\u2011]/.test(next)) return end + next;
+        return stem + next;
+      });
+  }
+
+  /* Everything that makes the speech engine read noise instead of words. */
+  function cleanForSpeech(text) {
+    var s = String(text || '');
+    try { if (s.normalize) s = s.normalize('NFKC'); } catch (e) {}   // ligatures, full-width forms
+    s = s
+      .replace(/[\u00ad\u200b\ufeff\u180e]/g, '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+      .replace(/[|¦]+/g, ' ')
+      .replace(/(?:https?:\/\/|www\.)\S+/gi, ' ')
+      .replace(/[A-Za-z0-9._%+{}(),-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g, ' ')
+      .replace(/\b10\.\d{4,9}\/\S+/g, ' ')
+      .replace(/\[\s*\d+(?:\s*[,\u2013\u2014;-]\s*\d+)*\s*\]/g, ' ')
+      .replace(/[\u2022\u00b7\u2023\u25aa\u25ab\u25e6\u25cf\u25cb\u25c6\u25c7\u25a0\u25a1\u25b8\u25ba\u25c4\u2605\u2606\u2713\u2714\u203b\u2020\u2021\u00a7\u00b6]/g, ' ');
+    var lines = s.split('\n'), keep = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].replace(/[ \t\u00a0\u2000-\u200a]+/g, ' ').trim();
+      if (!ln) continue;
+      if (ln.length < 40 && !/[\p{L}]/u.test(ln)) continue;   // rules, numbers, stray symbols
+      keep.push(ln);
+    }
+    s = keep.join('\n')
+      .replace(/\s+([,.;:!?])/g, '$1')
+      .replace(/([,;:])\1+/g, '$1')
+      .replace(/([.!?])\1{2,}/g, '$1')
+      .replace(/\.{4,}/g, '\u2026')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+    return s;
+  }
+
+  var ABBREV_RE = /^(?:mr|mrs|ms|dr|prof|sr|jr|st|smt|shri|sri|vs|etc|e\.g|i\.e|viz|cf|al|no|nos|fig|figs|eq|eqs|ref|refs|ch|sec|vol|vols|pp|p|ed|eds|approx|min|max|inc|ltd|co|corp|dept|univ|gov|rs|cm|mm|km|kg|mg|ml|hr|hrs|ft|lb|oz|dist|est|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun|ak|up|mp|usa|uk|ie|resp|viz|ca|op|edn)$/i;
+
+  function needsMerge(prev, next) {
+    var p = prev.replace(/["'\u201d\u2019)\]]+$/, '');
+    var last = (p.match(/\S+$/) || [''])[0];
+    if (!/[.!?]$/.test(last)) return true;
+    if (ABBREV_RE.test(last.replace(/\.$/, ''))) return true;               // Dr. / e.g. / Rs.
+    if (/^[A-Z\u00c0-\u00dd]\.$/.test(last)) return true;                   // an initial: A. P. J.
+    if (/^\d+\.$/.test(last) && /^\d/.test(next)) return true;              // 3.2.1 numbering
+    if (/^[a-z\u00df-\u00ff]/.test(next)) return true;                      // sentence cannot start lowercase
+    return false;
+  }
+
+  function chunkSentence(s) {
+    if (s.length <= MAX_CHARS) return [s];
+    var pieces = s.split(/(?<=[,;:\u2014\u2013)])\s+/), out = [], cur = '';
+    for (var i = 0; i < pieces.length; i++) {
+      var nx = cur ? cur + ' ' + pieces[i] : pieces[i];
+      if (nx.length > MAX_CHARS && cur) { out.push(cur); cur = pieces[i]; }
+      else cur = nx;
+    }
+    if (cur) out.push(cur);
+    var final = [];
+    for (i = 0; i < out.length; i++) {
+      var p = out[i];
+      while (p.length > MAX_CHARS) {
+        var cut = p.lastIndexOf(' ', MAX_CHARS);
+        if (cut < 40) cut = MAX_CHARS;
+        final.push(p.slice(0, cut).trim());
+        p = p.slice(cut).trim();
+      }
+      if (p) final.push(p);
+    }
+    return final;
+  }
 
   function splitSentences(text) {
-    var parts = text.split(/(?<=[.!?।॥])\s+|\n+/);
-    var merged = [];
-    for (var i = 0; i < parts.length; i++) {
-      var p = parts[i].trim();
-      if (!p) continue;
-      var prev = merged.length ? merged[merged.length - 1] : null;
-      if (prev && (prev.length < 45 || ABBR.test(prev))) merged[merged.length - 1] = prev + ' ' + p;
-      else merged.push(p);
-    }
-    var out = [];
-    for (var j = 0; j < merged.length; j++) {
-      var s = merged[j];
-      if (s.length <= MAX_CHARS) { out.push(s); continue; }
-      var pieces = s.split(/(?<=[,;:—])\s+/);
-      var cur = '';
-      for (var k = 0; k < pieces.length; k++) {
-        var nx = cur ? cur + ' ' + pieces[k] : pieces[k];
-        if (nx.length > MAX_CHARS && cur) { out.push(cur); cur = pieces[k]; }
-        else cur = nx;
+    var paras = String(text).split(/\n{2,}/), out = [];
+    for (var pi = 0; pi < paras.length; pi++) {
+      var toks = paras[pi].split(/\s+/), cur = '';
+      for (var i = 0; i < toks.length; i++) {
+        var t = toks[i];
+        if (!t) continue;
+        if (!cur) { cur = t; continue; }
+        var ends = /[.!?\u0964\u0965]["'\u201d\u2019)\]]*$/.test(cur) && !/\.\.\.$/.test(cur);
+        if (ends && !needsMerge(cur, t)) { out.push(cur); cur = t; }
+        else cur += ' ' + t;
       }
       if (cur) out.push(cur);
     }
-    return out;
+    var chunked = [];
+    for (var j = 0; j < out.length; j++) {
+      var parts = chunkSentence(out[j]);
+      for (var k = 0; k < parts.length; k++) if (parts[k]) chunked.push(parts[k]);
+    }
+    // glue stray fragments ("2010).", "paragraph,") onto their neighbour: a one-word
+    // utterance makes the voice stop and start again
+    var res = [];
+    for (var g = 0; g < chunked.length; g++) {
+      var piece = chunked[g];
+      if (piece.length < 18 && res.length) res[res.length - 1] += ' ' + piece;
+      else res.push(piece);
+    }
+    return res;
   }
 
+  /* Running heads, footers and page numbers: learned from repetition across pages. */
+  function edgeKey(text) {
+    return String(text).toLowerCase()
+      .replace(/[0-9]+/g, '#')
+      .replace(/[^\p{L}\p{N}#]+/gu, ' ')
+      .trim();
+  }
+  var PAGE_NO_RE = /^[\s\-–—·.()\[\]]*(?:page|pg\.?|p\.)?[\s\-–—·.()\[\]]*\d{1,4}[\s\-–—·.()\[\]]*(?:(?:of|\/)\s*\d{1,4})?[\s\-–—·.()\[\]]*$/i;
+  var ROMAN_RE = /^[\s\-–—·.()\[\]]*[ivxlcdm]{1,7}[\s\-–—·.()\[\]]*$/i;
+
+  function isFurniture(line) {
+    if (!line.edge) return false;
+    if (PAGE_NO_RE.test(line.text) || ROMAN_RE.test(line.text)) return true;
+    return false;
+  }
+
+  function learnEdgeKeys(pages) {
+    var counts = Object.create(null), i, j;
+    for (i = 0; i < pages.length; i++) {
+      var seen = Object.create(null);
+      for (j = 0; j < pages[i].lines.length; j++) {
+        var l = pages[i].lines[j];
+        if (!l.edge) continue;
+        var k = edgeKey(l.text);
+        if (!k || k.length < 2) continue;
+        if (seen[k]) continue;
+        seen[k] = 1;
+        counts[k] = (counts[k] || 0) + 1;
+      }
+    }
+    var need = Math.max(REPEAT_MIN, Math.ceil(pages.length * REPEAT_SHARE));
+    var keep = Object.create(null);
+    for (var key in counts) if (counts[key] >= need) keep[key] = 1;
+    return keep;
+  }
+
+  /* Share of letters that are Devanagari, used to pick the starting voice. */
   function devanagariShare(text) {
     var dev = 0, latin = 0;
     for (var i = 0; i < text.length; i++) {
       var c = text.charCodeAt(i);
-      if (c >= 0x0900 && c <= 0x097f) dev++;
-      else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) latin++;
+      if (isDev(c)) dev++;
+      else if (isLatinLetter(c)) latin++;
     }
     var letters = dev + latin;
     return letters ? dev / letters : 0;
   }
 
+  /* Broken Devanagari: calibre/legacy-font conversions store Hindi as scrambled Latin
+     codepoints or strip the matras, so the words that come out are not the words printed.
+     Reading those aloud is worse than saying nothing, so the app detects it and says so. */
+  function devanagariHealth(text) {
+    var s = String(text || '');
+    var n = Math.min(s.length, 30000);
+    var dev = 0, latin = 0, latinInDevToken = 0, marks = 0, orphan = 0, token = '';
+    var flush = function () {
+      if (!token) return;
+      var hasDev = false, devC = 0, foreign = 0;
+      for (var k = 0; k < token.length; k++) {
+        var c = token.charCodeAt(k);
+        if (isDev(c)) { hasDev = true; devC++; }
+        else if (isLatinLetter(c)) foreign++;
+      }
+      if (hasDev) latinInDevToken += foreign;
+      token = '';
+    };
+    for (var i = 0; i < n; i++) {
+      var code = s.charCodeAt(i);
+      if (code <= 32 || /\s/.test(s[i])) flush(); else token += s[i];
+      if (isDev(code)) {
+        dev++;
+        if ((code >= 0x093e && code <= 0x094f) || code === 0x0962 || code === 0x0963) {
+          marks++;
+          var p = s.charCodeAt(i - 1);
+          var ok = (p >= 0x0915 && p <= 0x0939) || (p >= 0x0958 && p <= 0x095f) ||
+            p === 0x093c || p === 0x0902 || p === 0x0903 || p === 0x0950;
+          if (!ok) orphan++;
+        }
+      } else if (isLatinLetter(code)) latin++;
+    }
+    flush();
+    var foreignRate = dev ? latinInDevToken / dev : 0;
+    var orphanRate = marks ? orphan / marks : 0;
+    var share = (dev + latin) ? dev / (dev + latin) : 0;
+    var broken = dev >= 60 && (foreignRate > 0.06 || orphanRate > 0.12);
+    return { broken: broken, share: share, foreignRate: foreignRate, orphanRate: orphanRate, devChars: dev };
+  }
+
+
+  /* One page of PDF -> ordered, de-furnished running text. */
+  function stripFurniture(lines, learned) {
+    var out = [];
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      if (l.edge) {
+        if (isFurniture(l)) continue;
+        var k = edgeKey(l.text);
+        if (k && learned[k]) continue;
+      }
+      out.push(l);
+    }
+    return out;
+  }
+
+  function extractPageText(lines, pageW, pageH, learned) {
+    var kept = stripFurniture(lines, learned || {});
+    if (!kept.length) return '';
+    var gutter = findGutter(kept, pageW);
+    var ordered = orderPageLines(kept, gutter);
+    return joinPageLines(ordered, pageH);
+  }
+  /* ==== end extraction core ==== */
+
   async function extractPdf(data, title) {
     var pdf = await pdfjsLib.getDocument({ data: data, isEvalSupported: false }).promise;
-    var sentences = [];
     var total = pdf.numPages;
-    var emptyPages = 0;
+    var bufferAll = total <= 800;         // learn page furniture from the whole document
+    var sample = bufferAll ? total : 80;  // ...or from its first pages when it is a big book
+    var pages = [], learned = null, carry = '';
+    var sentences = [], emptyPages = 0, chars = 0, done = 0;
+
+    function emitPage(pd) {
+      var raw = extractPageText(pd.lines, pd.W, pd.H, learned || {});
+      var full = carry ? carry + '\n' + raw : raw;
+      carry = '';
+      var m = /(?:^|\s)([\p{L}][\u00ad\u002d\u2010\u2011])$/u.exec(full);
+      if (m) { carry = m[1]; full = full.slice(0, full.length - m[1].length); }
+      var text = cleanForSpeech(rejoinHyphens(full));
+      chars += text.length;
+      var sents = splitSentences(text);
+      if (!sents.length) emptyPages++;
+      for (var i = 0; i < sents.length; i++) sentences.push({ t: sents[i], p: pd.p });
+      done++;
+      els.bar.style.width = Math.round((done / total) * 100) + '%';
+    }
+
     for (var p = 1; p <= total; p++) {
       var page = await pdf.getPage(p);
+      var vp = page.getViewport({ scale: 1 });
       var tc = await page.getTextContent();
-      var text = normalize(itemsToText(tc.items));
-      if (!text) emptyPages++;
-      var sents = splitSentences(text);
-      for (var i = 0; i < sents.length; i++) sentences.push({ t: sents[i], p: p });
-      setStatus('Reading page ' + p + ' of ' + total);
-      els.bar.style.width = Math.round((p / total) * 100) + '%';
+      var lines = buildLines(tc.items, vp.width, vp.height);
       if (page.cleanup) page.cleanup();
-      await tick(0);            // keep the tab responsive on long books
+      var pd = { p: p, lines: lines, W: vp.width, H: vp.height };
+      if (bufferAll) {
+        pages.push(pd);
+      } else if (!learned) {
+        pages.push(pd);
+        if (pages.length >= sample) {
+          learned = learnEdgeKeys(pages);
+          for (var b = 0; b < pages.length; b++) emitPage(pages[b]);
+          pages = [];
+        }
+      } else {
+        emitPage(pd);
+      }
+      setStatus('Reading page ' + p + ' of ' + total);
+      await tick(0);              // keep the tab responsive on long books
+    }
+    if (pages.length) {
+      learned = learned || learnEdgeKeys(pages);
+      for (var q = 0; q < pages.length; q++) emitPage(pages[q]);
+    }
+    if (carry) {
+      var rest = carry.replace(/[\u00ad\u002d\u2010\u2011]$/, '');
+      if (rest.length > 2) sentences.push({ t: rest, p: total });
     }
     if (pdf.destroy) { try { pdf.destroy(); } catch (e) {} }
-    return { sentences: sentences, pages: total, emptyPages: emptyPages };
+
+    // A PDF whose text layer holds a watermark and nothing else is a scan, not a book.
+    if (total >= 3 && (sentences.length === 0 || chars < total * 30)) {
+      sentences = [];
+      emptyPages = total;
+    }
+    return { sentences: sentences, pages: total, emptyPages: emptyPages, chars: chars };
   }
 
   /* ---------- persistence ---------- */
@@ -490,6 +881,7 @@
     var s = S.sentences[S.idx] || null;
     els.btnPlay.textContent = S.playing ? '❚❚' : '▶';
     els.btnPlay.setAttribute('aria-label', S.playing ? 'Pause' : 'Play');
+    els.btnPlay.disabled = !!S.damaged;
     els.docTitle.textContent = S.title || 'Document';
     els.docMeta.textContent = s
       ? 'Page ' + s.p + ' of ' + S.pages + ' · sentence ' + (S.idx + 1) + ' of ' + S.sentences.length + ' · ' + fmtPct(S.idx, S.sentences.length) + '%'
@@ -568,6 +960,7 @@
 
   function speakCurrent() {
     var synth = window.speechSynthesis;
+    if (S.damaged) { S.playing = false; render(); setStatus('Not read aloud: this PDF\'s text layer is damaged.'); return; }
     if (!synth) { S.playing = false; render(); setStatus('This browser has no speech engine.'); return; }
     if (S.idx >= S.sentences.length) { finishDoc(); return; }
     var token = ++speakToken;
@@ -642,6 +1035,7 @@
   }
 
   function togglePlay() {
+    if (S.damaged) { setStatus('Not read aloud: this PDF\'s text layer is damaged.'); return; }
     if (!window.speechSynthesis) { setStatus('This browser has no speech engine.'); return; }
     if (S.playing) {
       try { window.speechSynthesis.cancel(); } catch (e) {}
@@ -692,6 +1086,17 @@
       setStatus('Empty');
       return;
     }
+    var sample = '', si;
+    for (si = 0; si < S.sentences.length && sample.length < 20000; si += 3) sample += S.sentences[si].t + ' ';
+    var health = devanagariHealth(sample);
+    S.damaged = !!health.broken;
+    els.readerMsg.innerHTML = S.damaged
+      ? '<div class="errbox"><b>Not read aloud: this PDF\'s text layer is damaged.</b> ' +
+        'The file stores its Devanagari as broken characters (matras and half letters are missing), so the ' +
+        'words below are not the words printed on the page. Reading them would say the wrong thing, so the app ' +
+        'stops here instead. The text has to be rebuilt from the page images with OCR first. ' +
+        'Nothing is wrong with your phone or with the app.</div>'
+      : '';
     var share = devanagariShare(S.sentences.map(function (s) { return s.t; }).join(' ').slice(0, 4000));
     if (share > 0.3) S.lang = 'hi';
     else if (share < 0.05) S.lang = 'en';
@@ -704,7 +1109,9 @@
     }
     try { await idb.put(docKey, { sentences: S.sentences, pages: S.pages, title: title, ts: Date.now() }); } catch (e) {}
     savePos();
-    if (share > 0.3) {
+    if (S.damaged) {
+      setStatus('Not read aloud: damaged text layer');
+    } else if (share > 0.3) {
       setStatus('Devanagari text · Hindi voice');
     }
     return true;
@@ -825,7 +1232,14 @@
     setLang: setLang,
     pickVoice: pickVoice,
     splitSentences: splitSentences,
-    itemsToText: itemsToText
+    cleanForSpeech: cleanForSpeech,
+    rejoinHyphens: rejoinHyphens,
+    buildLines: buildLines,
+    findGutter: findGutter,
+    orderPageLines: orderPageLines,
+    extractPageText: extractPageText,
+    devanagariHealth: devanagariHealth,
+    edgeKey: edgeKey
   };
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
