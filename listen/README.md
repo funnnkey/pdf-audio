@@ -10,6 +10,8 @@ files with Edge TTS; the phone app cannot, see "What it does not do".
 ## What it does
 
 - Extracts text in the browser with pdf.js, page by page, so a long book does not freeze the tab.
+- Rebuilds the reading order from the page geometry, so a two-column textbook is read down one
+  column and then the other, not across the gutter (see "Getting the words right").
 - Reads it aloud with the phone's built-in speech engine (`speechSynthesis`).
 - Language switch: **English**, **हिंदी**, **संस्कृत**.
 - Big one-handed controls: play/pause in the middle of the bottom bar, previous/next sentence,
@@ -26,12 +28,39 @@ files with Edge TTS; the phone app cannot, see "What it does not do".
   feature.
 - **No OCR.** A scanned PDF (pages that are pictures of text) has no text layer and comes out empty.
   The app says so plainly instead of reading nothing.
+- **It will not read a damaged text layer.** Some Hindi PDFs (calibre conversions, old fonts) store
+  Devanagari as scrambled Latin characters or lose the matras. The words in the file are then not the
+  words on the page, so the app detects that and stops instead of reading nonsense aloud.
 - **Sanskrit has no Android voice.** The संस्कृत option reads Devanagari with the Hindi voice and
   says so in the app. Pronunciation is approximate.
 - **Pasted links often fail.** Most sites block a page from fetching their PDFs (cross-origin).
   Downloading the PDF and picking it from the phone always works.
 - Playback can pause when the phone locks or Chrome goes to the background. That is Chrome's
   behaviour, not the app's.
+
+## Getting the words right
+
+pdf.js hands back text in content-stream order, which for a real textbook is not the order a person
+reads. Everything after that is done here, in `app.js`:
+
+- **Lines and columns.** Items are grouped into lines by baseline, and lines are split where a wide
+  gap separates two blocks on the same baseline. A two-column page is found from its vertical
+  channel (counted per x, so a full-width title does not hide it), and each band of the page is read
+  down the left column and then down the right. A line that spans the channel — a title, a section
+  rule, a full-width figure — is read in its own place.
+- **Hyphenated line breaks.** A line ending in `-` is joined to the next one, across a page break
+  too. Real compounds keep their hyphen (`self-`, `non-`, `state-of-the-`, anything already
+  hyphenated before the break).
+- **Running heads, footers, page numbers.** Lines near the top and bottom of the page are compared
+  across pages; anything that repeats (with numbers normalised) is furniture and is dropped, as are
+  standalone page numbers and roman folios. Learned per document, never hardcoded.
+- **Junk that hurts speech.** Ligatures (`ﬁ` → `fi`), soft hyphens, zero-width characters, bullets,
+  superscript footnote markers, bracket citation numbers, URLs, e-mail runs, DOI strings, rules and
+  lines with no letters at all.
+- **Sentences.** Split on `.`, `?`, `!`, `।`, `॥`, but not after `Dr.`, `e.g.`, `Fig.`, `Rs.`, an
+  initial (`A. P. J.`), a section number (`3.2.1`), or before a lowercase word. Decimals and Indian
+  numbering (`1,50,000.50`) stay in one piece. Stray fragments are glued to their neighbour so the
+  voice does not stop and start on one word.
 
 ## Run it
 
@@ -73,10 +102,21 @@ python3 -m http.server 8000     # in this folder
 
 ## How it was tested
 
-Chrome 159 at a 390×844 phone viewport: a real 15-page PDF (arXiv 1706.03762) extracted to 496
-sentences in 0.8 s; a 120-page book to 3968 sentences in 2.3 s with no frame longer than 17 ms;
-playback start, auto-advance, pause, resume, sentence skip, language switch, speed, saved position
-across a reload, a Devanagari PDF, and a scanned PDF (correctly reported as having no text layer).
+Chrome at a 390×844 phone viewport, against a small corpus of real PDFs with the failure shapes a
+textbook hits, comparing the old extraction with this one sentence for sentence:
+
+| PDF | Shape | Old | New |
+| --- | --- | --- | --- |
+| Attention Is All You Need (arXiv 1706.03762, 15 pp) | two columns, LaTeX hyphenation, ligatures | 496 sentences, 13 broken hyphen fragments, 8 page numbers, 8 e-mail/URL runs read aloud | 400 sentences, 0 of each |
+| BERT (arXiv 1810.04805, 16 pp) | two columns, column-interleaved stream | 1128 sentences, 293 broken hyphen fragments, 11 e-mail runs | 645 sentences, 2, 0 |
+| GPT-3 (arXiv 2005.14165, 75 pp) | two columns, long tables | 2772 sentences, 50 page numbers, 15 hyphen fragments | 2234 sentences, 0, 1 |
+| Two-column test page (built) | deliberately interleaved stream, hyphenated breaks, running head, folio | reads across the gutter: "Reading order matters when a page is The right column follows the left in set in two…" | reads down the left column, then the right; "information" rejoined |
+| Textbook page (built) | figure + caption, running head, page numbers, `ﬁ` ligature, soft hyphen, URL, e-mail, footnote marker | keeps the running head and both page numbers, reads the URL and the e-mail out loud | drops all of them, `ﬁrst` → `first`, `cooperate` spelled out |
+| Rigved Hindi (1853 pp, calibre) | text layer with scrambled Devanagari | 43 052 sentences of mixed Latin-Extended and Devanagari characters, 1 852 watermark lines | 45 693, watermark stripped, and the damaged-text check stops playback |
+| RUDRAM scan (24 pp) | no text layer, watermark only | 24 sentences of "3VESBN" | nothing: reported as scanned images |
+
+Also checked: a 1853-page book extracts in 7.6 s in Node with the same code; the Devanagari check
+stays quiet on a clean Hindi PDF and fires on the scrambled one.
 
 Not tested on a physical Android phone, and real audio output could not be heard in the build
 environment (the Linux Chrome used for testing has no TTS voices). On a phone, the voices come from
