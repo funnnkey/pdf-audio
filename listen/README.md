@@ -1,6 +1,6 @@
 # Listen — read a PDF aloud on your phone
 
-A single-page web app for Chrome on Android. Pick a PDF from the phone (or paste a link), and the
+A single-page web app for Chrome on Android. Pick a PDF or a .txt from the phone (or paste a link), and the
 phone's own speech engine reads it out. Nothing is uploaded, there is no server, no API key and no
 account. Add it to the home screen and it opens like an app, offline.
 
@@ -89,6 +89,24 @@ before playback: tap a chapter and the reading starts there.
   sentence in the text panel moves the reading there, so a wrong list never traps you.
 - The saved position now records the chapter as well, so the resume card says which chapter you
   stopped in.
+
+## Text files
+
+A cleaned-up book is usually a `.txt`, so the app takes those too: pick one from the phone or paste a
+link, and it reads it with the same cleanup, sentence splitting, chapter detection, contents screen,
+saved position and language chips as a PDF.
+
+- Read as UTF-8. A byte-order mark is dropped and CRLF or lone CR line endings are treated as newlines.
+- Lines that are exactly `[[page 155]]` become page breaks, so a book that was OCR'd page by page
+  keeps its page structure, and the reader, the progress and the chapter list all use those numbers.
+- A file with no page markers is split into pages of about 2,400 characters at a sentence end, so a
+  file that is one enormous line with no line breaks still reads in order and never becomes one
+  utterance.
+- 40 MB is the limit. A bigger file is cut at 40 MB, and the app says so on the home screen and names
+  the page it stopped at; nothing is dropped silently.
+- A book whose section numbers restart (सूक्त १ in every मण्डल of the Rigved) gets every heading in
+  page order, and the contents line says so in plain words: how many sections were found, and that
+  the numbering restarts.
 
 ## OCR
 
