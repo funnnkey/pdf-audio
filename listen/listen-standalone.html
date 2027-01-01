@@ -156,20 +156,20 @@
   </header>
 
   <section id="home" class="screen">
-    <h1>Listen to any PDF</h1>
-    <p class="sub">Pick a PDF from your phone, or paste a link. Your phone's own voice reads it out. The file never leaves the device.</p>
+    <h1>Listen to any PDF or text file</h1>
+    <p class="sub">Pick a PDF or a .txt from your phone, or paste a link. Your phone's own voice reads it out. The file never leaves the device.</p>
 
     <button id="btnPick" class="big">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path d="M13 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V9z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
         <path d="M13 3v6h6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
       </svg>
-      <span id="btnPickLabel">Choose a PDF</span>
+      <span id="btnPickLabel">Choose a PDF or .txt</span>
     </button>
-    <input id="fileInput" type="file" accept="application/pdf,.pdf,application/octet-stream" hidden />
+    <input id="fileInput" type="file" accept="application/pdf,.pdf,application/octet-stream,text/plain,.txt" hidden />
 
     <div class="linkrow">
-      <input id="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/book.pdf" />
+      <input id="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/book.pdf or book.txt" />
       <button id="btnOpenUrl" class="secondary">Open</button>
     </div>
 
@@ -740,7 +740,7 @@
    */
   var NUM_WORD = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20 };
   var ROMAN = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
-  var CHAP_WORD = /^(chapter|chap\.?|\u0905\u0927\u094d\u092f\u093e\u092f|unit|part)\s*([0-9\u0966-\u096f]{1,3}|[ivxlcdm]{1,7}|[a-z]{3,10})\b/i;
+  var CHAP_WORD = /^(chapter|chap\.?|\u0905\u0927\u094d\u092f\u093e\u092f|\u0938\u0942\u0915\u094d\u0924|\u092e\u0923\u094d\u0921\u0932|\u0905\u0937\u094d\u091f\u0915|\u0916\u0923\u094d\u0921|\u092a\u0930\u094d\u0935|\u092d\u093e\u0917|\u092a\u094d\u0930\u0915\u0930\u0923|unit|part)\s*([0-9\u0966-\u096f]{1,3}|[ivxlcdm]{1,7}|[a-z]{3,10})(?![0-9\u0966-\u096f])/i;
   var NUM_HEAD = /^([0-9\u0966-\u096f]{1,2}(?:\.[0-9\u0966-\u096f]{1,2}){0,2})[.)]?\s+\S/;
 
   function digitVal(ch) {
@@ -772,6 +772,18 @@
   function normHead(s) {
     return String(s).toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, ' ').trim();
   }
+  /* Books like the Rigved restart their section numbers (सूक्त १ in every मण्डल). Treat a
+     sequence as sectioned when it climbs inside runs and only drops at a restart. */
+  function runsWithRestarts(nums) {
+    var runs = 0, up = 0, pairs = 0, i;
+    for (i = 1; i < nums.length; i++) {
+      if (nums[i] === null || nums[i - 1] === null) continue;
+      pairs++;
+      if (nums[i] > nums[i - 1]) up++;
+      else if (nums[i] < nums[i - 1]) { runs++; }
+    }
+    return pairs >= 3 && runs >= 1 && up / pairs >= 0.75;
+  }
   function isIncreasing(nums) {
     var up = 0, pairs = 0;
     for (var i = 1; i < nums.length; i++) {
@@ -797,6 +809,29 @@
     var bookLabels = Object.keys(labelNums).length;
     var labelCount = bookLabels;
     for (var lp in labelsPerPage) if (labelsPerPage[lp] >= 3) tocPages2[lp] = 1;
+    // A book whose section numbers restart (सूक्त १ in every मण्डल) has no single climbing
+    // sequence, so take its worded headings in page order, keep every one, and say so.
+    var wHeads = [], wNums = [], wi;
+    for (wi = 0; wi < heads.length; wi++) {
+      var wh = heads[wi];
+      if ((tocPages && tocPages[wh.p]) || tocPages2[wh.p]) continue;
+      var wt = String(wh.text || '').trim();
+      if (wt.length < 2 || wt.length > 90) continue;
+      var wm0 = CHAP_WORD.exec(wt);
+      var wn0 = wm0 ? parseNum(wm0[2]) : null;
+      if (wn0 === null) continue;
+      wHeads.push({ text: wt, p: wh.p, num: wn0, big: !!wh.big, top: !!wh.top, caps: isCapsHeading(wt) });
+      wNums.push(wn0);
+    }
+    if (wHeads.length >= 6 && runsWithRestarts(wNums)) {
+      var wm1 = CHAP_WORD.exec(wHeads[0].text);
+      var wname0 = wm1 ? wm1[1].toLowerCase() : 'chapter';
+      var uniq = {}, ucount = 0, ui;
+      for (ui = 0; ui < wNums.length; ui++) if (!uniq[wNums[ui]]) { uniq[wNums[ui]] = 1; ucount++; }
+      return finishChapters(sentences, wHeads, wname0 + ' headings', 3, 0,
+        'its numbering restarts, so ' + ucount + ' numbers cover ' + wHeads.length + ' ' + wname0 +
+        (/[^\x00-\x7f]/.test(wname0) ? '' : 's'));
+    }
     for (i = 0; i < heads.length; i++) {
       var h = heads[i];
       if ((tocPages && tocPages[h.p]) || tocPages2[h.p]) continue;   // a contents page is not a chapter
@@ -836,8 +871,18 @@
       return finishChapters(sentences, caps, 'capitalised headings', 6, labelCount);
     }
     var worded = cands.filter(function (c) { return c.worded; });
-    if (worded.length >= 3 && isIncreasing(worded.map(function (c) { return c.num; }))) {
+    var wnums = worded.map(function (c) { return c.num; });
+    if (worded.length >= 3 && isIncreasing(wnums)) {
       return finishChapters(sentences, worded, 'chapter headings', 3, labelCount);
+    }
+    if (worded.length >= 6 && runsWithRestarts(wnums)) {
+      var wm = CHAP_WORD.exec(worded[0].text);
+      var wname = wm ? wm[1].toLowerCase() : 'chapter';
+      var distinct = {}, dcount = 0, di;
+      for (di = 0; di < wnums.length; di++) if (!distinct[wnums[di]]) { distinct[wnums[di]] = 1; dcount++; }
+      return finishChapters(sentences, worded, wname + ' headings', 3, 0,
+        'its numbering restarts, so ' + dcount + ' numbers cover ' + worded.length + ' ' + wname +
+        (/[^\x00-\x7f]/.test(wname) ? '' : 's'));
     }
     // Numbered headings only count as chapters when the document is built that way:
     // sub-numbered (4.1, 4.2 ...) like a textbook, or single-level with a contents page.
@@ -871,7 +916,7 @@
     return t.split(/\s+/).length <= 8;
   }
 
-  function finishChapters(sentences, list, how, minCount, labelCount) {
+  function finishChapters(sentences, list, how, minCount, labelCount, extra) {
     var firstOnPage = {}, i;
     for (i = 0; i < sentences.length; i++) {
       if (firstOnPage[sentences[i].p] === undefined) firstOnPage[sentences[i].p] = i;
@@ -906,6 +951,7 @@
     if (labelCount >= 3 && labelCount !== chapters.length) {
       note += ' · the book numbers ' + labelCount + ' chapters';
     }
+    if (extra) note += ' · ' + extra;
     return { chapters: chapters, note: note };
   }
 
@@ -1102,6 +1148,109 @@
     return {
       sentences: sentences, pages: total, emptyPages: emptyPages, chars: chars,
       chapters: det.chapters, chapterNote: det.note
+    };
+  }
+
+  /* ---------- plain text (.txt) ---------- */
+  var TEXT_MAX = 40 * 1024 * 1024;                       // 40 MB; bigger files are cut and we say so
+  var PAGE_MARK = /^[ \t]*\[\[[ \t]*page[ \t]+([0-9]+)[ \t]*\]\][ \t]*$/i;
+
+  function decodeText(buf) {
+    var s = new TextDecoder('utf-8').decode(new Uint8Array(buf));
+    return s.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\u0000/g, '');
+  }
+
+  /* Break text that has no page markers into readable pages, preferring a sentence end.
+     This is also what keeps a file that is one enormous line from becoming one utterance. */
+  function chunkText(text, target) {
+    var out = [], i = 0, len = text.length;
+    target = target || 2400;
+    if (!len) return [{ n: 1, text: '' }];
+    while (i < len) {
+      var end = Math.min(len, i + target);
+      if (end < len) {
+        var slice = text.slice(i, end);
+        var br = Math.max(slice.lastIndexOf('\n\n'), slice.lastIndexOf('. '), slice.lastIndexOf('\u0964 '),
+          slice.lastIndexOf('? '), slice.lastIndexOf('! '), slice.lastIndexOf('\n'));
+        if (br > target * 0.35) end = i + br + 1;
+      }
+      out.push({ n: out.length + 1, text: text.slice(i, end) });
+      i = end;
+    }
+    return out;
+  }
+
+  function textPages(text) {
+    var lines = text.split('\n'), pages = [], cur = null, buf = [], marked = false;
+    for (var i = 0; i < lines.length; i++) {
+      var m = PAGE_MARK.exec(lines[i]);
+      if (m) {
+        marked = true;
+        if (cur !== null) pages.push({ n: cur, text: buf.join('\n') });
+        cur = parseInt(m[1], 10) || (pages.length + 1);
+        buf = [];
+      } else buf.push(lines[i]);
+    }
+    if (cur !== null) pages.push({ n: cur, text: buf.join('\n') });
+    if (marked && pages.length) return { pages: pages, marked: true };
+    return { pages: chunkText(text, 2400), marked: false };
+  }
+
+  /* Headings in plain text carry no geometry, so a short line that names a chapter or
+     section is taken at face value, and a page of "title ... 42" lines is a contents page. */
+  function textHeads(pageText, pageNo, heads, toc) {
+    var lines = pageText.split('\n'), content = 0, tocish = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var t = lines[i].replace(/[ \t\u00a0]+/g, ' ').trim();
+      if (!t) continue;
+      content++;
+      if (t.length <= 80 && /[\s.\u2026\u00b7]{3,}\s*[0-9\u0966-\u096f]{1,4}$/.test(t)) tocish++;
+      else if (/^[0-9\u0966-\u096f]{1,4}$/.test(t)) tocish++;
+      if (t.length < 2 || t.length > 90) continue;
+      if (CHAP_WORD.test(t) || NUM_HEAD.test(t) || isCapsHeading(t)) {
+        heads.push({ text: t, big: true, short: t.length <= 70, top: true, p: pageNo });
+      }
+    }
+    if (content >= 8 && tocish >= 5 && tocish >= content * 0.4) toc[pageNo] = 1;
+  }
+
+  async function extractText(buf, title) {
+    var totalBytes = buf.byteLength || buf.length || 0;
+    var body = buf, truncated = false;
+    if (totalBytes > TEXT_MAX) {
+      body = buf.slice ? buf.slice(0, TEXT_MAX) : buf;
+      truncated = true;
+    }
+    var text = decodeText(body);
+    var tp = textPages(text);
+    var pages = tp.pages, sentences = [], heads = [], toc = {}, chars = 0, empty = 0, maxP = 0;
+    for (var i = 0; i < pages.length; i++) {
+      var pn = pages[i].n || (i + 1);
+      if (pn > maxP) maxP = pn;
+      var clean = cleanForSpeech(rejoinHyphens(pages[i].text));
+      chars += clean.length;
+      var sents = splitSentences(clean);
+      if (!sents.length) empty++;
+      for (var j = 0; j < sents.length; j++) sentences.push({ t: sents[j], p: pn });
+      if (heads.length < 6000) textHeads(pages[i].text, pn, heads, toc);
+      if (i % 40 === 0) {
+        setStatus('Reading page ' + (i + 1) + ' of ' + pages.length);
+        els.bar.style.width = Math.round(((i + 1) / pages.length) * 100) + '%';
+        await tick(0);                        // keeps the tab answering taps on a long book
+      }
+    }
+    els.bar.style.width = '100%';
+    var det = sentences.length ? detectChapters(sentences, heads, toc) : { chapters: [], note: 'no chapters found' };
+    var note = '';
+    if (truncated) {
+      note = '<b>That file is ' + (totalBytes / 1048576).toFixed(1) + ' MB and the app reads the first ' +
+        (TEXT_MAX / 1048576) + ' MB.</b> It stopped at page ' + maxP + '; everything after that was not loaded. ' +
+        'Split the file and open the parts one at a time.';
+    }
+    return {
+      sentences: sentences, pages: maxP, emptyPages: empty, chars: chars,
+      chapters: det.chapters, chapterNote: det.note, truncNote: note,
+      pageMarkers: tp.marked
     };
   }
 
@@ -1576,17 +1725,19 @@
     S.playing = false;
     if (!S.sentences.length) {
       showHome();
-      homeMsg('<b>No text found.</b> This PDF looks like scanned images — there is no text layer to read. ' +
-        'You can run OCR on the first pages here, on this phone.', 'errbox');
-      S.scanned = true;
-      showOcr('home');
+      homeMsg(opts && opts.text
+        ? '<b>No text found.</b> That file has no readable text in it.'
+        : '<b>No text found.</b> This PDF looks like scanned images — there is no text layer to read. ' +
+          'You can run OCR on the first pages here, on this phone.', 'errbox');
+      S.scanned = !(opts && opts.text);
+      if (!(opts && opts.text)) showOcr('home');
       setStatus('Empty');
       return;
     }
     var sample = '', si;
     for (si = 0; si < S.sentences.length && sample.length < 20000; si += 3) sample += S.sentences[si].t + ' ';
     var health = devanagariHealth(sample);
-    S.damaged = !(opts && opts.ocr) && !!health.broken;
+    S.damaged = !(opts && (opts.ocr || opts.text)) && !!health.broken;
     els.readerMsg.innerHTML = S.damaged
       ? '<div class="errbox"><b>Not read aloud: this PDF\'s text layer is damaged.</b> ' +
         'The file stores its Devanagari as broken characters (matras and half letters are missing), so the ' +
@@ -1614,6 +1765,7 @@
     if (result.emptyPages && result.emptyPages === result.pages) {
       homeMsg('Every page had no text layer.', 'errbox');
     }
+    if (result.truncNote) homeMsg(result.truncNote, 'warnbox');
     try { await idb.put(docKey, { sentences: S.sentences, pages: S.pages, title: title, chapters: S.chapters, chapterNote: S.chapterNote, ts: Date.now() }); } catch (e) {}
     savePos();
     if (S.damaged) {
@@ -1625,6 +1777,10 @@
     return true;
   }
 
+  function isTextName(name, type) {
+    return /\.(txt|text)$/i.test(String(name || '')) || /^text\/plain/i.test(String(type || ''));
+  }
+
   async function openFile(file) {
     if (!file) return;
     homeMsg('');
@@ -1633,8 +1789,9 @@
     setStatus('Opening ' + file.name);
     try {
       var buf = await file.arrayBuffer();
-      S.bytes = new Uint8Array(buf).slice();     // pdf.js detaches what it is handed
-      var result = await extractPdf(new Uint8Array(buf), file.name);
+      var asText = isTextName(file.name, file.type);
+      S.bytes = asText ? null : new Uint8Array(buf).slice();   // pdf.js detaches what it is handed
+      var result = asText ? await extractText(buf, file.name) : await extractPdf(new Uint8Array(buf), file.name);
       var key = docKeyFor(file.name, file.size);
       var saved = loadPositions()[key];
       var start = 0;
@@ -1642,14 +1799,14 @@
         var at = window.confirm('You stopped at sentence ' + (saved.idx + 1) + ' of ' + saved.n + ' (' + fmtPct(saved.idx, saved.n) + '%). Continue from there?\n\nOK = continue · Cancel = start over');
         if (at) start = saved.idx;
       }
-      await startDoc(result, file.name, key, start, { resume: start > 2 });
+      await startDoc(result, file.name, key, start, { resume: start > 2, text: asText });
     } catch (e) {
       showHome();
-      homeMsg('<b>Could not open that PDF.</b> ' + esc((e && e.message) || String(e)), 'errbox');
+      homeMsg('<b>Could not open that file.</b> ' + esc((e && e.message) || String(e)), 'errbox');
       setStatus('Failed');
     } finally {
       els.btnPick.disabled = false;
-      els.btnPickLabel.textContent = 'Choose a PDF';
+      els.btnPickLabel.textContent = 'Choose a PDF or .txt';
     }
   }
 
@@ -1662,14 +1819,15 @@
       var res = await fetch(url, { mode: 'cors' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       var buf = await res.arrayBuffer();
-      S.bytes = new Uint8Array(buf).slice();
       var name = decodeURIComponent((url.split('?')[0].split('/').pop() || 'link.pdf'));
-      var result = await extractPdf(new Uint8Array(buf), name);
-      await startDoc(result, name, docKeyFor(name, buf.byteLength), 0);
+      var asText = isTextName(name, res.headers.get('content-type'));
+      S.bytes = asText ? null : new Uint8Array(buf).slice();
+      var result = asText ? await extractText(buf, name) : await extractPdf(new Uint8Array(buf), name);
+      await startDoc(result, name, docKeyFor(name, buf.byteLength), 0, { text: asText });
     } catch (e) {
-      homeMsg('<b>That link did not load.</b> Most sites block a web page from fetching their PDFs directly ' +
-        '(cross-origin), so this only works for links that allow it. Open the PDF in Chrome, download it, then use ' +
-        '“Choose a PDF”.', 'warnbox');
+      homeMsg('<b>That link did not load.</b> Most sites block a web page from fetching their files directly ' +
+        '(cross-origin), so this only works for links that allow it. Open the file in Chrome, download it, then use ' +
+        '“Choose a PDF or .txt”.', 'warnbox');
       setStatus('Link failed');
     } finally {
       els.btnOpenUrl.disabled = false;
