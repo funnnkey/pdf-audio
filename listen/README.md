@@ -67,10 +67,35 @@ reads. Everything after that is done here, in `app.js`:
   numbering (`1,50,000.50`) stay in one piece. Stray fragments are glued to their neighbour so the
   voice does not stop and start on one word.
 
+## Chapters
+
+After extraction the app looks for chapter headings and, when it finds them, opens a contents screen
+before playback: tap a chapter and the reading starts there.
+
+- Headings are scored, not matched one by one: a candidate earns points for a chapter word
+  (`Chapter 1`, `CHAPTER ONE`, `अध्याय 1`), a number (`1.`, `2.4`, Devanagari `१४६.`), a larger font
+  than the page's body text, a short line and a position near the top of a page.
+- An accepted list has to be an increasing sequence, so a page of stray numbers cannot become a
+  chapter list. Worded chapters need 3 or more; numbered headings need 4 or more sub-numbered
+  (`4.1`) entries, or 6 or more single-level entries in a document that also has a contents page.
+  Anything else reports **no chapters found** and the app reads from the start as before.
+- A contents page is recognised (dot leaders, or right-aligned folios on their own line) and is not
+  taken as chapters.
+- Front matter is skipped by default: with chapters found, playback starts at chapter 1, and the
+  contents screen keeps a row for the front matter if you want it.
+- The contents screen shows the count ("Chapters found: 6"), each chapter's page, percentage and a
+  rough length in minutes. A chapter's length never runs past the time left in the book, and the
+  minutes are rounded the honest way (about 12, not 11.6). The reader has a **Chapters** button to jump anywhere, and tapping any
+  sentence in the text panel moves the reading there, so a wrong list never traps you.
+- The saved position now records the chapter as well, so the resume card says which chapter you
+  stopped in.
+
 ## OCR
 
 When a PDF has no text layer (a scan) or a text layer that is scrambled (some calibre-converted
-Hindi books), the app offers **OCR this PDF**. It is offered only in those two cases.
+Hindi books), the app offers **OCR this PDF** automatically. Press **Home** with any document loaded
+and the same card is there anyway, so OCR is one tap away for any PDF that reads badly but not badly
+enough to trigger the automatic offer.
 
 - Runs `tesseract.js` in the page: the page is drawn to a canvas at 200 dpi, recognised, and the
   result goes through the same cleanup as text-layer PDFs (ligatures, hyphen breaks, sentence
