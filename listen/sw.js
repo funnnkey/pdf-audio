@@ -1,5 +1,5 @@
 /* Listen — offline cache for the app shell. Bump CACHE when the files change. */
-var CACHE = 'listen-v3';
+var CACHE = 'listen-v4';
 var ASSETS = [
   './',
   './index.html',
