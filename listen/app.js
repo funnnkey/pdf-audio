@@ -23,6 +23,7 @@
     homeMsg: $('homeMsg'),
     docTitle: $('docTitle'), docMeta: $('docMeta'), bar: $('bar'),
     textPanel: $('textPanel'), readerMsg: $('readerMsg'),
+    ocrHome: $('ocrHome'), ocrReader: $('ocrReader'),
     langNote: $('langNote'), status: $('status'),
     btnPlay: $('btnPlay'), btnPrev: $('btnPrev'), btnNext: $('btnNext'),
     btnSpeed: $('btnSpeed'), btnTextToggle: $('btnTextToggle')
@@ -33,7 +34,8 @@
 
   var S = {
     title: '', docKey: '', pages: 0,
-    sentences: [], idx: 0, damaged: false,
+    sentences: [], idx: 0, damaged: false, scanned: false,
+    bytes: null, ocr: { running: false, stop: false, page: 0, total: 0, chars: 0 },
     playing: false, busy: false,
     lang: 'en', rate: 1,
     voices: [], voiceNote: '',
@@ -814,6 +816,156 @@
     else setStatus('Paused at sentence ' + (S.idx + 1));
   }
 
+  /* ---------- OCR for scanned pages and damaged text layers ----------
+   * tesseract.js runs the page pictures through a wasm OCR engine on the phone. It is
+   * offered only when there is nothing to read (a scan) or when the text layer is
+   * scrambled, and it is capped so a phone is never asked to chew through a whole book.
+   */
+  var OCR_MAX_PAGES = 50;
+  var OCR_DPI = 200;
+
+  function ocrAvailable() {
+    return !!window.Tesseract && !window.__LISTEN_NO_OCR && !!S.bytes;
+  }
+  function ocrLang() { return S.lang === 'sa' ? 'san' : (S.lang === 'hi' ? 'hin' : 'eng'); }
+  function ocrLangName() { return S.lang === 'sa' ? 'Sanskrit' : (S.lang === 'hi' ? 'Hindi' : 'English'); }
+
+  function ocrCard() {
+    var el = document.getElementById('ocrCard');
+    if (el) return el;
+    var d = document.createElement('div');
+    d.id = 'ocrCard';
+    d.className = 'card ocr';
+    d.innerHTML =
+      '<div class="t">OCR this PDF</div>' +
+      '<div class="m" style="margin-top:4px">Reads the page pictures with tesseract.js on this phone. Up to ' +
+        OCR_MAX_PAGES + ' pages at a time, a few minutes for a chapter: keep the screen on and the app in front ' +
+        'while it runs.</div>' +
+      '<div class="row" style="margin-top:12px"><button class="go" id="ocrStart">Start OCR</button></div>' +
+      '<div id="ocrRun" hidden style="margin-top:14px">' +
+        '<div class="progress"><div id="ocrBar"></div></div>' +
+        '<div class="m" id="ocrStatus" style="margin-top:8px">Starting…</div>' +
+        '<div class="row" style="margin-top:10px"><button class="secondary" id="ocrStop">Stop</button></div>' +
+      '</div>';
+    d.querySelector('#ocrStart').addEventListener('click', runOcr);
+    d.querySelector('#ocrStop').addEventListener('click', function () {
+      if (S.ocr.running) { S.ocr.stop = true; setStatus('Stopping after this page…'); }
+    });
+    return d;
+  }
+
+  function showOcr(where) {
+    var slot = where === 'reader' ? els.ocrReader : els.ocrHome;
+    var other = where === 'reader' ? els.ocrHome : els.ocrReader;
+    other.hidden = true;
+    other.innerHTML = '';
+    if (!ocrAvailable()) {
+      slot.innerHTML = window.Tesseract
+        ? '<div class="warnbox">Open the PDF first, then OCR it here.</div>'
+        : '<div class="warnbox">OCR is not built into the offline single-file copy. Open the hosted app to OCR this PDF.</div>';
+      slot.hidden = false;
+      return;
+    }
+    var card = ocrCard();
+    slot.innerHTML = '';
+    slot.appendChild(card);
+    slot.hidden = false;
+    var b = card.querySelector('#ocrStart');
+    b.textContent = 'OCR ' + ocrLangName() + ' · up to ' + Math.min(OCR_MAX_PAGES, S.pages || OCR_MAX_PAGES) + ' pages';
+    b.disabled = false;
+    card.querySelector('#ocrRun').hidden = true;
+  }
+
+  function hideOcr() {
+    els.ocrHome.hidden = true;
+    els.ocrReader.hidden = true;
+    els.ocrHome.innerHTML = '';
+    els.ocrReader.innerHTML = '';
+  }
+
+  function ocrProgress() {
+    var o = S.ocr;
+    var pct = o.total ? Math.round((o.page / o.total) * 100) : 0;
+    var bar = document.getElementById('ocrBar');
+    var st = document.getElementById('ocrStatus');
+    if (bar) bar.style.width = pct + '%';
+    if (st) st.textContent = 'Page ' + Math.max(1, o.page) + ' of ' + o.total + ' · ' +
+      o.chars + ' characters · ' + pct + '%';
+  }
+
+  async function runOcr() {
+    if (S.ocr.running || !ocrAvailable()) return;
+    var bytes = S.bytes;
+    var lang = ocrLang();
+    var total = Math.min(OCR_MAX_PAGES, S.pages || OCR_MAX_PAGES);
+    S.ocr = { running: true, stop: false, page: 0, total: total, chars: 0 };
+    var startBtn = document.getElementById('ocrStart');
+    var runBox = document.getElementById('ocrRun');
+    if (startBtn) startBtn.disabled = true;
+    if (runBox) runBox.hidden = false;
+    ocrProgress();
+    setStatus('Loading the OCR engine (' + ocrLangName() + ')…');
+    var worker = null, sentences = [], pagesDone = 0, failure = '';
+    try {
+      // absolute: the worker resolves these against its own location, not the page
+      var base = new URL('vendor/ocr/', location.href).href;
+      worker = await Tesseract.createWorker(lang, 1, {
+        workerPath: base + 'worker.min.js',
+        corePath: base + 'core',
+        langPath: base + 'lang',
+        gzip: false,
+        logger: function (m) {
+          if (!m || m.status !== 'recognizing text' || !S.ocr.running) return;
+          var bar = document.getElementById('ocrBar');
+          if (bar) bar.style.width = Math.round(((S.ocr.page - 1 + (m.progress || 0)) / S.ocr.total) * 100) + '%';
+        }
+      });
+      var pdf = await pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false }).promise;
+      total = Math.min(total, pdf.numPages);
+      S.ocr.total = total;
+      for (var p = 1; p <= total; p++) {
+        if (S.ocr.stop) break;
+        var page = await pdf.getPage(p);
+        var vp = page.getViewport({ scale: OCR_DPI / 72 });
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.floor(vp.width);
+        canvas.height = Math.floor(vp.height);
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+        if (page.cleanup) page.cleanup();
+        var res = await worker.recognize(canvas);
+        canvas.width = 0;
+        canvas.height = 0;                    // free the page bitmap before the next one
+        var text = cleanForSpeech(rejoinHyphens(res && res.data ? res.data.text : ''));
+        var sents = splitSentences(text);
+        for (var i = 0; i < sents.length; i++) sentences.push({ t: sents[i], p: p });
+        S.ocr.page = p;
+        S.ocr.chars += text.length;
+        pagesDone = p;
+        ocrProgress();
+        setStatus('OCR page ' + p + ' of ' + total + ' · keep the screen on');
+        await tick(0);
+      }
+      if (pdf.destroy) { try { pdf.destroy(); } catch (e) {} }
+    } catch (e) {
+      failure = (e && e.message) || String(e);
+    } finally {
+      if (worker) { try { await worker.terminate(); } catch (e) {} }
+      S.ocr.running = false;
+      if (startBtn) startBtn.disabled = false;
+    }
+    if (!sentences.length) {
+      if (runBox) runBox.hidden = true;
+      setStatus(failure ? 'OCR failed: ' + failure
+        : (S.ocr.stop ? 'OCR stopped · nothing read yet' : 'OCR found no text on these pages'));
+      return;
+    }
+    var key = (S.docKey || 'ocr') + ':ocr:' + lang + ':' + pagesDone;
+    hideOcr();
+    await startDoc({ sentences: sentences, pages: S.pages, emptyPages: 0 },
+      (S.title || 'Document') + ' · OCR', key, 0, { ocr: true });
+    setStatus('OCR text · ' + pagesDone + ' page' + (pagesDone === 1 ? '' : 's') + ' · tap ▶');
+  }
+
   /* ---------- loading a document ---------- */
   function setLang(lang) {
     S.lang = lang;
@@ -822,7 +974,7 @@
     if (S.playing) speakCurrent();
   }
 
-  async function startDoc(result, title, docKey, startIdx) {
+  async function startDoc(result, title, docKey, startIdx, opts) {
     S.sentences = result.sentences;
     S.pages = result.pages;
     S.title = title;
@@ -832,14 +984,16 @@
     if (!S.sentences.length) {
       showHome();
       homeMsg('<b>No text found.</b> This PDF looks like scanned images — there is no text layer to read. ' +
-        'OCR is not built in. Try a PDF that has selectable text.', 'errbox');
+        'You can run OCR on the first pages here, on this phone.', 'errbox');
+      S.scanned = true;
+      showOcr('home');
       setStatus('Empty');
       return;
     }
     var sample = '', si;
     for (si = 0; si < S.sentences.length && sample.length < 20000; si += 3) sample += S.sentences[si].t + ' ';
     var health = devanagariHealth(sample);
-    S.damaged = !!health.broken;
+    S.damaged = !(opts && opts.ocr) && !!health.broken;
     els.readerMsg.innerHTML = S.damaged
       ? '<div class="errbox"><b>Not read aloud: this PDF\'s text layer is damaged.</b> ' +
         'The file stores its Devanagari as broken characters (matras and half letters are missing), so the ' +
@@ -850,6 +1004,8 @@
     var share = devanagariShare(S.sentences.map(function (s) { return s.t; }).join(' ').slice(0, 4000));
     if (share > 0.3) S.lang = 'hi';
     else if (share < 0.05) S.lang = 'en';
+    S.scanned = false;
+    hideOcr();
     showReader();
     render();
     setStatus('Ready · tap ▶ to listen');
@@ -860,6 +1016,7 @@
     try { await idb.put(docKey, { sentences: S.sentences, pages: S.pages, title: title, ts: Date.now() }); } catch (e) {}
     savePos();
     if (S.damaged) {
+      showOcr('reader');
       setStatus('Not read aloud: damaged text layer');
     } else if (share > 0.3) {
       setStatus('Devanagari text · Hindi voice');
@@ -875,6 +1032,7 @@
     setStatus('Opening ' + file.name);
     try {
       var buf = await file.arrayBuffer();
+      S.bytes = new Uint8Array(buf).slice();     // pdf.js detaches what it is handed
       var result = await extractPdf(new Uint8Array(buf), file.name);
       var key = docKeyFor(file.name, file.size);
       var saved = loadPositions()[key];
@@ -903,6 +1061,7 @@
       var res = await fetch(url, { mode: 'cors' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       var buf = await res.arrayBuffer();
+      S.bytes = new Uint8Array(buf).slice();
       var name = decodeURIComponent((url.split('?')[0].split('/').pop() || 'link.pdf'));
       var result = await extractPdf(new Uint8Array(buf), name);
       await startDoc(result, name, docKeyFor(name, buf.byteLength), 0);
@@ -965,6 +1124,7 @@
     if (S.playing) { try { window.speechSynthesis.cancel(); } catch (e) {} S.playing = false; releaseWakeLock(); }
     savePos();
     showHome();
+    if (S.scanned) showOcr('home');
     refreshResume();
   });
   document.addEventListener('visibilitychange', function () {
