@@ -12,6 +12,8 @@ files with Edge TTS; the phone app cannot, see "What it does not do".
 - Extracts text in the browser with pdf.js, page by page, so a long book does not freeze the tab.
 - Rebuilds the reading order from the page geometry, so a two-column textbook is read down one
   column and then the other, not across the gutter (see "Getting the words right").
+- **OCR** for a scanned PDF or a damaged text layer, run on the phone with tesseract.js: up to 50
+  pages at a time, with a page-by-page progress bar and a stop button (see "OCR").
 - Reads it aloud with the phone's built-in speech engine (`speechSynthesis`).
 - Language switch: **English**, **हिंदी**, **संस्कृत**.
 - Big one-handed controls: play/pause in the middle of the bottom bar, previous/next sentence,
@@ -26,8 +28,11 @@ files with Edge TTS; the phone app cannot, see "What it does not do".
 - **It does not save an MP3.** Chrome's speech engine will not hand over its audio: there is no
   stream to record, so on-device MP3 would need a server or a native app. Reading aloud is the
   feature.
-- **No OCR.** A scanned PDF (pages that are pictures of text) has no text layer and comes out empty.
-  The app says so plainly instead of reading nothing.
+- **OCR is capped at 50 pages.** It runs on the phone and takes minutes per chapter; a 1 853-page
+  book would take hours and would be killed by the browser long before it finished. OCR a chapter at
+  a time, or OCR the whole book once on a computer.
+- **OCR is not in the single-file build.** `listen-standalone.html` cannot carry the OCR worker, the
+  wasm engine and the language data, so it says OCR is unavailable and reads text-layer PDFs only.
 - **It will not read a damaged text layer.** Some Hindi PDFs (calibre conversions, old fonts) store
   Devanagari as scrambled Latin characters or lose the matras. The words in the file are then not the
   words on the page, so the app detects that and stops instead of reading nonsense aloud.
@@ -61,6 +66,23 @@ reads. Everything after that is done here, in `app.js`:
   initial (`A. P. J.`), a section number (`3.2.1`), or before a lowercase word. Decimals and Indian
   numbering (`1,50,000.50`) stay in one piece. Stray fragments are glued to their neighbour so the
   voice does not stop and start on one word.
+
+## OCR
+
+When a PDF has no text layer (a scan) or a text layer that is scrambled (some calibre-converted
+Hindi books), the app offers **OCR this PDF**. It is offered only in those two cases.
+
+- Runs `tesseract.js` in the page: the page is drawn to a canvas at 200 dpi, recognised, and the
+  result goes through the same cleanup as text-layer PDFs (ligatures, hyphen breaks, sentence
+  splitting), so the reader, the saved position and the voice all work the same way.
+- Language follows the chip: English → `eng`, हिंदी → `hin`, संस्कृत → `san`. The trained data is
+  fetched only when OCR is switched on (1.1 MB for Hindi, 4.1 MB for English, 12.4 MB for Sanskrit),
+  so the normal path stays a 1.7 MB app.
+- Up to 50 pages per run, with a progress bar that moves page by page, the page count on screen, and
+  a Stop button. The warning that it takes minutes and needs the screen on is in the card before you
+  start.
+- Measured on a server CPU with the same wasm engine: 2.0 s per page for `san`, 3.1 s for `hin` on a
+  300-dpi page, 240–280 MB of memory. Expect roughly 3–5× that on a phone, so about 10 s a page.
 
 ## Run it
 
@@ -96,6 +118,7 @@ python3 -m http.server 8000     # in this folder
 | `index.html` | The app screen and styles |
 | `app.js` | Extraction, sentence splitting, playback, saved position |
 | `vendor/pdf.min.js`, `vendor/pdf.worker.min.js` | pdf.js 3.11.174 (Apache-2.0), bundled so nothing loads from a CDN |
+| `vendor/ocr/` | tesseract.js 5.1.1 (Apache-2.0): `tesseract.min.js`, `worker.min.js`, the wasm core, and `lang/{eng,hin,san}.traineddata` from tessdata_fast |
 | `manifest.webmanifest`, `sw.js`, `icons/` | Install-to-home-screen and offline cache |
 | `build_standalone.py` | Builds `listen-standalone.html` from the files above |
 | `listen-standalone.html` | The same app as one 1.7 MB file, for opening from the phone's storage |
@@ -117,6 +140,10 @@ textbook hits, comparing the old extraction with this one sentence for sentence:
 
 Also checked: a 1853-page book extracts in 7.6 s in Node with the same code; the Devanagari check
 stays quiet on a clean Hindi PDF and fires on the scrambled one.
+
+OCR, run in Chrome on the same 390×844 viewport: the scanned RUDRAM (English, Latin script) gave
+11 sentences for 2 pages; three pages of the Rigved OCR'd with `san` gave clean Devanagari
+("ऋग्वेद", "गंगा सहाय शर्मा", "व्याकरणाचार्य") where the text layer held "Ēशासक", "शमाμ".
 
 Not tested on a physical Android phone, and real audio output could not be heard in the build
 environment (the Linux Chrome used for testing has no TTS voices). On a phone, the voices come from
