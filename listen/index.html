@@ -159,20 +159,20 @@
   </header>
 
   <section id="home" class="screen">
-    <h1>Listen to any PDF</h1>
-    <p class="sub">Pick a PDF from your phone, or paste a link. Your phone's own voice reads it out. The file never leaves the device.</p>
+    <h1>Listen to any PDF or text file</h1>
+    <p class="sub">Pick a PDF or a .txt from your phone, or paste a link. Your phone's own voice reads it out. The file never leaves the device.</p>
 
     <button id="btnPick" class="big">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path d="M13 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V9z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
         <path d="M13 3v6h6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
       </svg>
-      <span id="btnPickLabel">Choose a PDF</span>
+      <span id="btnPickLabel">Choose a PDF or .txt</span>
     </button>
-    <input id="fileInput" type="file" accept="application/pdf,.pdf,application/octet-stream" hidden />
+    <input id="fileInput" type="file" accept="application/pdf,.pdf,application/octet-stream,text/plain,.txt" hidden />
 
     <div class="linkrow">
-      <input id="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/book.pdf" />
+      <input id="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/book.pdf or book.txt" />
       <button id="btnOpenUrl" class="secondary">Open</button>
     </div>
 
